@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
 
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from antigravity_reader import read_antigravity
+from runtime_sources import running_source_ids
 from taskbar import TaskbarDock
 from sources import Reading, SourceWorker, discover
 from source_dialog import SourceDialog
@@ -44,6 +45,9 @@ STARTUP_VBS = (
 )
 
 REFRESH_INTERVAL_MS = 10_000
+RUNTIME_SCAN_INTERVAL_MS = 3_000
+INSTALL_SCAN_INTERVAL_SECONDS = 60
+FLYOUT_OPEN_GUARD_SECONDS = 1.2
 
 
 def status_color(remaining: float) -> str:
@@ -574,10 +578,19 @@ class RefreshWorker(QThread):
         self.ready.emit(snapshot)
 
 
+def foreground_window():
+    """Read the foreground HWND; missing Windows state is not a fullscreen window."""
+    try:
+        user = ctypes.windll.user32
+        user.GetForegroundWindow.restype = wintypes.HWND
+        return user.GetForegroundWindow()
+    except (AttributeError, OSError):
+        return None
+
+
 def fullscreen_on_monitor(widget):
     user = ctypes.windll.user32
-    user.GetForegroundWindow.restype = wintypes.HWND
-    foreground = user.GetForegroundWindow()
+    foreground = foreground_window()
     if not foreground:
         return False
     hwnd = wintypes.HWND(foreground)
@@ -604,6 +617,8 @@ class QuotaTrayApp:
         self.cfg = load_config()
         self.dialog = None
         self.detected = discover()
+        self.running_sources = running_source_ids() or frozenset()
+        self._last_install_scan = time.monotonic()
         self.readings = {}
         self.jobs = {}
         self.checked = {}
@@ -617,6 +632,9 @@ class QuotaTrayApp:
         self.worker = RefreshWorker()
         self.worker.ready.connect(self.render)
         self._resume_panel = False
+        self._tray_last_toggle = -1000.0
+        self._panel_open_guard = 0.0
+        self._panel_open_foreground = None
         self.dock = TaskbarDock()
         self.mode = self.cfg.get("mode", "bar")
         if self.mode not in ("bar", "icon", "float"):
@@ -727,7 +745,7 @@ class QuotaTrayApp:
 
         self.scan_timer = QTimer()
         self.scan_timer.timeout.connect(self.detect_changes)
-        self.scan_timer.start(60000)
+        self.scan_timer.start(RUNTIME_SCAN_INTERVAL_MS)
         self.theme_timer = QTimer()
         self.theme_timer.timeout.connect(self.apply_appearance)
         self.theme_timer.start(2000)
@@ -761,8 +779,16 @@ class QuotaTrayApp:
         names.update({spec["id"]: spec["name"] for spec in self.cfg.get("sources", [])})
         return names
 
-    def slot_ids(self):
+    def dashboard_source_names(self):
+        """Keep installed monitors in settings but hide stopped local clients."""
         names = self.source_names()
+        for uid in ("claude", "gemini"):
+            if uid not in self.running_sources:
+                names.pop(uid, None)
+        return names
+
+    def slot_ids(self, runtime_only=False):
+        names = self.dashboard_source_names() if runtime_only else self.source_names()
         visible = [uid for uid in names if uid not in self.cfg.get("hidden", [])]
         default = (visible + ["", ""])[:2]
         selected = self.cfg.get("slots", default)
@@ -784,6 +810,10 @@ class QuotaTrayApp:
 
     def scan_sources(self):
         self.detected = discover()
+        self._last_install_scan = time.monotonic()
+        running = running_source_ids()
+        if running is not None:
+            self.running_sources = running
         self.apply_sources()
         self.refresh(force=True)
 
@@ -794,8 +824,10 @@ class QuotaTrayApp:
 
     def poll_sources(self, force=False):
         specs = {s["id"]: s for s in self.cfg.get("sources", [])}
-        if "claude" in self.detected:
+        if "claude" in self.detected and "claude" in self.running_sources:
             specs["claude"] = None
+        else:
+            specs.pop("claude", None)
         for uid, spec in specs.items():
             if uid in self.jobs or uid in self.cfg.get("hidden", []):
                 continue
@@ -824,7 +856,7 @@ class QuotaTrayApp:
                                          snap.primary, snap.secondary, error=snap.error)
         self.readings["gemini"] = Reading("Antigravity", plans_by_id["gemini"] or "套餐待确认", self.ag_groups.get("gemini-5h"),
                                           self.ag_groups.get("gemini-weekly"), error=self.ag_error)
-        names = self.source_names()
+        names = self.dashboard_source_names()
         visible = {}
         for uid, title in names.items():
             if uid in self.cfg.get("hidden", []):
@@ -851,7 +883,7 @@ class QuotaTrayApp:
                     item.setText(f"{origin}    {names[uid]}    {visible[uid].error}")
                     self.dialog.items.blockSignals(False)
         self.flyout.fit_rows()
-        selected = [visible[uid] for uid in self.slot_ids() if uid in visible]
+        selected = [visible[uid] for uid in self.slot_ids(runtime_only=True) if uid in visible]
         for widget in (self.pill, self.button):
             widget.selected = selected
             widget.update()
@@ -870,11 +902,27 @@ class QuotaTrayApp:
             self.position_flyout()
 
     def detect_changes(self):
-        detected = discover()
-        if detected != self.detected:
+        running = running_source_ids()
+        if running is None:
+            running = self.running_sources
+        previous = self.running_sources
+        runtime_changed = running != previous
+        self.running_sources = running
+        now = time.monotonic()
+        installed_changed = False
+        if runtime_changed or now - self._last_install_scan >= INSTALL_SCAN_INTERVAL_SECONDS:
+            detected = discover()
+            installed_changed = detected != self.detected
             self.detected = detected
+            self._last_install_scan = now
+        if runtime_changed or installed_changed:
+            started = running - previous
+            if "claude" in started:
+                self.checked.pop("claude", None)
+            if "gemini" in started:
+                self.last_ag = -1000
             self.render_rows()
-            self.poll_sources()
+            self.refresh()
 
     def open_settings(self):
         button = self.flyout.buttons["settings"]
@@ -942,12 +990,22 @@ class QuotaTrayApp:
             self.button.hide()
             self.dock.release()
         self.tray.setVisible(not docked)
-        full = fullscreen_on_monitor(self.button if docked else self.pill)
-        self.pill.setVisible(self.mode == "float" and not full)
-        if full and self.flyout.isVisible():
-            self._resume_panel = self._pinned
-            self.hide_flyout()
-        elif not full and self._resume_panel:
+        floating_full = fullscreen_on_monitor(self.pill) if self.mode == "float" else False
+        self.pill.setVisible(self.mode == "float" and not floating_full)
+        visible = self.flyout.isVisible()
+        # The flyout and its launcher can sit on different monitors.
+        panel_full = fullscreen_on_monitor(self.flyout) if visible or self._resume_panel else False
+        same_foreground = bool(self._panel_open_foreground
+                               and foreground_window() == self._panel_open_foreground)
+        if not same_foreground:
+            self._panel_open_foreground = None
+        opening = time.monotonic() < self._panel_open_guard
+        if panel_full and visible:
+            # Respect an explicit open even if Windows has not activated us yet.
+            if not (opening or same_foreground or self.flyout.isActiveWindow()):
+                self._resume_panel = self._pinned
+                self.hide_flyout()
+        elif not panel_full and self._resume_panel:
             self._resume_panel = False
             self.show_flyout()
         if self.flyout.isVisible():
@@ -960,6 +1018,11 @@ class QuotaTrayApp:
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            now = time.monotonic()
+            interval = max(0.4, QApplication.doubleClickInterval() / 1000)
+            if now - self._tray_last_toggle < interval:
+                return
+            self._tray_last_toggle = now
             self.toggle_flyout()
 
     def position_flyout(self) -> None:
@@ -984,21 +1047,30 @@ class QuotaTrayApp:
         self.flyout.move(snap_point(point, self.flyout.size(), custom and self.flyout.snap_enabled))
 
     def toggle_flyout(self) -> None:
-        if self.flyout.isVisible():
+        if self.flyout.isVisible() and not self.flyout.isMinimized():
             self.hide_flyout()
         else:
             self.show_flyout()
 
     def show_flyout(self) -> None:
-        self.refresh()
+        self._panel_open_guard = time.monotonic() + FLYOUT_OPEN_GUARD_SECONDS
+        self._resume_panel = False
+        self.flyout.drag_offset = None
+        self.flyout.setCursor(Qt.OpenHandCursor)
         self.position_flyout()
-        self.flyout.show()
+        self._panel_open_foreground = foreground_window()
+        if self.flyout.isMinimized():
+            self.flyout.showNormal()
+        else:
+            self.flyout.show()
         self.flyout.raise_()
         if not self._pinned:
             self.flyout.activateWindow()
         self.button.set_active(True)
         self.pill.set_active(True)
         self.act_toggle.setText("收起额度面板")
+        # Paint the panel before initiating a new quota refresh.
+        QTimer.singleShot(100, self.refresh)
 
     def hide_flyout(self) -> None:
         self.flyout.hide()
@@ -1007,7 +1079,11 @@ class QuotaTrayApp:
         self.act_toggle.setText("展开额度面板")
 
     def _handle_flyout_deactivate(self) -> None:
-        if self._pinned or self.menu.isVisible() or self.dialog:
+        if not self.flyout.isVisible() or self.flyout.isActiveWindow():
+            return
+        if time.monotonic() < self._panel_open_guard:
+            return
+        if self._pinned or self.menu.isVisible() or self.dialog or QApplication.activePopupWidget():
             return
         # If user clicked the pill itself, let mouseReleaseEvent toggle cleanly
         cursor = self.pill.cursor().pos()
@@ -1041,7 +1117,8 @@ class QuotaTrayApp:
     def refresh(self, force=False) -> None:
         self.poll_sources(force)
         active = set(self.detected).difference(self.cfg.get("hidden", []))
-        if "gemini" in active and not self.ag_worker.isRunning() and (force or time.monotonic() - self.last_ag >= 60):
+        if ("gemini" in active and "gemini" in self.running_sources
+                and not self.ag_worker.isRunning() and (force or time.monotonic() - self.last_ag >= 60)):
             self.last_ag = time.monotonic()
             self.flyout.buttons["refresh"].setEnabled(False)
             self.ag_worker.start()

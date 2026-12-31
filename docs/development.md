@@ -13,6 +13,14 @@ py -3.12 -m venv .venv
 
 自检读取本地 Codex 记录。首次启动会自动识别本机客户端。重复启动可展开或收起面板。Windows 10 主屏横向任务栏支持嵌入显示，其他布局可能回退到通知区。
 
+## 回归测试
+
+在安装项目依赖后的 Windows Python 环境中，可执行以下测试，无需启动额度中心或连接 AI 服务：
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
 ## 可选的 Windows 启动器
 
 `start.bat`、`start_silent.vbs` 和 C# 启动器使用 `C:\ProgramData\anaconda3` 下的 Python。使用上述虚拟环境时，直接运行虚拟环境中的 Python 即可。
